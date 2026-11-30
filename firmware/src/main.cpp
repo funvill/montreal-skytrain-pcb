@@ -24,7 +24,7 @@ constexpr uint8_t PIN_BTN_BRIGHT = D1;  // SW2
 constexpr uint8_t PIN_BTN_SPEED = D2;   // SW3
 constexpr uint8_t PIN_BTN_LINE = D3;    // SW4
 const uint32_t BAUD_RATE = 115200;
-const uint8_t BUILD_NUMBER = 4;
+const uint8_t BUILD_NUMBER = 7;
 
 // Bring-up staging. The LED driver is brought up from loop() rather than
 // setup() so the heartbeat below starts printing before the RMT driver is
@@ -34,11 +34,10 @@ const uint8_t BUILD_NUMBER = 4;
 volatile uint8_t stage = 0;
 const uint32_t LED_INIT_DELAY_MS = 4000;   // let USB CDC enumerate first
 
-CRGB leds[NUM_LEDS];
+CRGB leds[NUM_LEDS];     // what is shown (keeps the fading tail)
+CRGB frame[NUM_LEDS];    // this frame's trains, drawn fresh each time
 
-uint8_t brightness = 40;
-uint16_t stepMs = 700;          // train advance interval
-const uint8_t FADE_PER_FRAME = 24;
+uint8_t brightness = 32;
 
 // 73 LEDs at full white would pull ~4.4 A; the board is fed from the XIAO's
 // USB connector, so cap well under what a PC port and the module's VBUS
@@ -46,26 +45,55 @@ const uint8_t FADE_PER_FRAME = 24;
 // the +5V test point.
 const uint32_t MAX_MILLIAMPS = 900;
 
+// ---- Train motion -------------------------------------------------------
+// Real trains are compressed in time (a ~2 min hop becomes ~1 s) but keep
+// their shape: stop at a station, pull away slowly, run, brake into the
+// next station. Between stations the light is shared by the two LEDs in
+// proportion to where the train is, so it glides instead of jumping.
+// Every dwell and run gets a little random variation so trains drift in
+// and out of step the way a real line does, and a train will not leave
+// for a station another train (same line, same direction) is still at.
+const uint16_t RUN_MS = 1100;          // station-to-station run, average
+const uint16_t DWELL_MS = 1400;        // stop at a station, average
+const uint16_t TERMINUS_MS = 3500;     // layover before turning back
+const uint8_t JITTER_PCT = 25;         // +/- random spread on the above
+const uint8_t TAIL_FADE = 14;          // per frame; bigger = shorter tail
+const uint8_t BASE_GLOW = 0;           // 0 = off; ~40 shows the lines faintly
+const uint16_t FRAME_MS = 16;          // ~60 fps
+
+// Speed button cycles these (percent of the times above; lower = faster).
+const uint8_t SPEED_STEPS[] = {100, 70, 50, 140};
+uint8_t speedStep = 0;
+
 // STM line colours
 const CRGB COLOR_GREEN = CRGB(0x00, 0x8E, 0x4F);
 const CRGB COLOR_ORANGE = CRGB(0xEF, 0x81, 0x22);
 const CRGB COLOR_YELLOW = CRGB(0xFF, 0xE3, 0x00);
 const CRGB COLOR_BLUE = CRGB(0x00, 0x83, 0xCA);
 
+const int MAX_TRAINS = 4;
+
+struct Train {
+  int at;              // station cursor the train is at / leaving from
+  int dir;             // +1 / -1 along the route
+  bool moving;         // false = dwelling at 'at'
+  uint32_t since;      // ms the current dwell/run started
+  uint32_t length;     // ms the current dwell/run lasts
+};
+
 struct Route {
-  const int *idx;    // LED index per station along the route
+  const int *idx;      // LED index per station along the route
   int count;
   CRGB color;
-  int trains;        // simultaneous trains on this route
-  int pos[4];        // per-train station cursor (max 4 trains)
-  int dir[4];        // +1 / -1
+  int trains;          // simultaneous trains on this route
+  Train t[MAX_TRAINS];
 };
 
 Route routes[] = {
-  {LINE_GREEN, LINE_GREEN_COUNT, COLOR_GREEN, 3, {0}, {0}},
-  {LINE_ORANGE, LINE_ORANGE_COUNT, COLOR_ORANGE, 3, {0}, {0}},
-  {LINE_YELLOW, LINE_YELLOW_COUNT, COLOR_YELLOW, 1, {0}, {0}},
-  {LINE_BLUE, LINE_BLUE_COUNT, COLOR_BLUE, 2, {0}, {0}},
+  {LINE_GREEN, LINE_GREEN_COUNT, COLOR_GREEN, 4, {}},
+  {LINE_ORANGE, LINE_ORANGE_COUNT, COLOR_ORANGE, 4, {}},
+  {LINE_YELLOW, LINE_YELLOW_COUNT, COLOR_YELLOW, 1, {}},
+  {LINE_BLUE, LINE_BLUE_COUNT, COLOR_BLUE, 2, {}},
 };
 const int ROUTE_COUNT = sizeof(routes) / sizeof(routes[0]);
 
@@ -95,7 +123,7 @@ void setup() {
 #if defined(ARDUINO_ARCH_ESP32)
   Serial.setTxTimeoutMs(0);   // never block waiting for a USB host to attach
 #endif
-  Serial.println("SkyTrain map v3 build " + String(BUILD_NUMBER));
+  Serial.println("Montreal metro map build " + String(BUILD_NUMBER));
 
   pinMode(PIN_BTN_MODE, INPUT_PULLUP);
   pinMode(PIN_BTN_BRIGHT, INPUT_PULLUP);
@@ -103,33 +131,123 @@ void setup() {
   pinMode(PIN_BTN_LINE, INPUT_PULLUP);
 }
 
+// base time scaled by the speed setting, with +/- JITTER_PCT randomness
+uint32_t vary(uint32_t base) {
+  uint32_t ms = base * SPEED_STEPS[speedStep] / 100;
+  long spread = (long)ms * JITTER_PCT / 100;
+  return ms + random(-spread, spread + 1);
+}
+
 void startLeds() {
   FastLED.addLeds<WS2812B, PIN_LED_DATA, GRB>(leds, NUM_LEDS);
   FastLED.setBrightness(brightness);
   // USB powered: hard cap regardless of brightness/animation choices
   FastLED.setMaxPowerInVoltsAndMilliamps(5, MAX_MILLIAMPS);
+  // No temporal dithering: at low global brightness a fading tail sits
+  // below one output step, and dithering then blinks the LED on and off
+  // to fake the in-between level - a visible flash at the station a
+  // train has just left.
+  FastLED.setDither(DISABLE_DITHER);
 
+  uint32_t now = millis();
   for (int r = 0; r < ROUTE_COUNT; r++) {
-    for (int t = 0; t < routes[r].trains; t++) {
-      routes[r].pos[t] = (routes[r].count * t) / routes[r].trains;
-      routes[r].dir[t] = (t % 2 == 0) ? 1 : -1;
+    Route &rt = routes[r];
+    for (int i = 0; i < rt.trains; i++) {
+      Train &tr = rt.t[i];
+      tr.at = (rt.count * i) / rt.trains;   // spread out along the line
+      tr.dir = (i % 2 == 0) ? 1 : -1;       // alternate directions
+      tr.moving = false;
+      tr.since = now;
+      tr.length = random(DWELL_MS);         // stagger the first departures
     }
   }
 }
 
-void advanceTrains() {
+// Is another same-direction train at, or heading into, station 'pos'?
+bool stationTaken(const Route &rt, int self, int pos, int dir) {
+  for (int i = 0; i < rt.trains; i++) {
+    if (i == self) continue;
+    const Train &o = rt.t[i];
+    if (o.dir != dir) continue;
+    if (o.at == pos || (o.moving && o.at + o.dir == pos)) return true;
+  }
+  return false;
+}
+
+void updateTrains(uint32_t now) {
   for (int r = 0; r < ROUTE_COUNT; r++) {
     Route &rt = routes[r];
-    for (int t = 0; t < rt.trains; t++) {
-      rt.pos[t] += rt.dir[t];
-      if (rt.pos[t] >= rt.count) {          // bounce at the terminus
-        rt.pos[t] = rt.count - 2;
-        rt.dir[t] = -1;
-      } else if (rt.pos[t] < 0) {
-        rt.pos[t] = 1;
-        rt.dir[t] = 1;
+    for (int i = 0; i < rt.trains; i++) {
+      Train &tr = rt.t[i];
+      if (now - tr.since < tr.length) continue;
+      if (tr.moving) {                       // arrived
+        tr.at += tr.dir;
+        tr.moving = false;
+        tr.since = now;
+        bool terminus = (tr.at + tr.dir < 0) || (tr.at + tr.dir >= rt.count);
+        tr.length = vary(terminus ? TERMINUS_MS : DWELL_MS);
+      } else {                               // dwell over: depart
+        if (tr.at + tr.dir < 0 || tr.at + tr.dir >= rt.count) tr.dir = -tr.dir;
+        if (stationTaken(rt, i, tr.at + tr.dir, tr.dir)) {
+          tr.since = now;                    // held at the platform
+          tr.length = 250;
+          continue;
+        }
+        tr.moving = true;
+        tr.since = now;
+        tr.length = vary(RUN_MS);
       }
     }
+  }
+}
+
+// add a share of a colour onto a frame LED (interchanges mix)
+void addLight(int led, CRGB color, uint8_t level) {
+  CRGB c = color;
+  c.nscale8_video(level);
+  frame[led] += c;
+}
+
+void drawTrains(uint32_t now) {
+  fill_solid(frame, NUM_LEDS, CRGB::Black);
+  if (BASE_GLOW) {
+    for (int r = 0; r < ROUTE_COUNT; r++)
+      for (int s = 0; s < routes[r].count; s++)
+        addLight(routes[r].idx[s], routes[r].color, BASE_GLOW);
+  }
+  // Trains on the same line combine by max, not sum: two trains passing
+  // each other (one LED, but really two tracks) must not double the
+  // station's brightness - that read as a flash. Different lines still
+  // add, so interchanges mix colours.
+  static uint8_t level[NUM_LEDS];
+  for (int r = 0; r < ROUTE_COUNT; r++) {
+    Route &rt = routes[r];
+    memset(level, 0, sizeof(level));
+    for (int i = 0; i < rt.trains; i++) {
+      Train &tr = rt.t[i];
+      if (!tr.moving) {
+        level[rt.idx[tr.at]] = 255;
+        continue;
+      }
+      // progress along the run, eased: slow pull-away, cruise, braking
+      uint32_t el = now - tr.since;
+      uint8_t p = el >= tr.length ? 255 : (el * 255) / tr.length;
+      p = ease8InOutCubic(p);
+      int from = rt.idx[tr.at], to = rt.idx[tr.at + tr.dir];
+      level[from] = max(level[from], (uint8_t)(255 - p));
+      level[to] = max(level[to], p);
+    }
+    for (int s = 0; s < rt.count; s++) {
+      int led = rt.idx[s];
+      if (level[led]) { addLight(led, rt.color, level[led]); level[led] = 0; }
+    }
+  }
+  // the shown frame keeps a short fading tail behind each train
+  fadeToBlackBy(leds, NUM_LEDS, TAIL_FADE);
+  for (int n = 0; n < NUM_LEDS; n++) {
+    leds[n].r = max(leds[n].r, frame[n].r);
+    leds[n].g = max(leds[n].g, frame[n].g);
+    leds[n].b = max(leds[n].b, frame[n].b);
   }
 }
 
@@ -142,7 +260,7 @@ void handleButtons() {
     lastPress = millis();
   }
   if (digitalRead(PIN_BTN_SPEED) == LOW) {
-    stepMs = (stepMs <= 200) ? 1200 : stepMs - 200;
+    speedStep = (speedStep + 1) % sizeof(SPEED_STEPS);
     lastPress = millis();
   }
   // PIN_BTN_MODE / PIN_BTN_LINE reserved for future animation modes
@@ -172,19 +290,20 @@ void loop() {
 
   handleButtons();
 
-  EVERY_N_MILLISECONDS_I(trainTimer, 700) {
-    trainTimer.setPeriod(stepMs);
-    advanceTrains();
-  }
+  static uint32_t lastFrame = 0;
+  uint32_t now = millis();
+  if (now - lastFrame < FRAME_MS) return;
+  lastFrame = now;
 
-  // fade trails, then draw trains at full line colour
-  fadeToBlackBy(leds, NUM_LEDS, FADE_PER_FRAME);
-  for (int r = 0; r < ROUTE_COUNT; r++) {
-    Route &rt = routes[r];
-    for (int t = 0; t < rt.trains; t++) {
-      leds[rt.idx[rt.pos[t]]] = rt.color;
-    }
+  updateTrains(now);
+  drawTrains(now);
+#ifdef DIAG_LEDS
+  {
+    const Train &y = routes[2].t[0];
+    Serial.printf("D %lu %d %d %u | %u,%u,%u %u,%u,%u %u,%u,%u\n", now, y.at, y.dir, y.moving,
+                  leds[2].r, leds[2].g, leds[2].b, leds[1].r, leds[1].g, leds[1].b,
+                  leds[0].r, leds[0].g, leds[0].b);
   }
+#endif
   FastLED.show();
-  delay(16);
 }
