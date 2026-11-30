@@ -23,8 +23,16 @@ constexpr uint8_t PIN_BTN_MODE = D0;    // SW1
 constexpr uint8_t PIN_BTN_BRIGHT = D1;  // SW2
 constexpr uint8_t PIN_BTN_SPEED = D2;   // SW3
 constexpr uint8_t PIN_BTN_LINE = D3;    // SW4
+// The XIAO's own BOOT button. Only a boot-mode strap while RESET is
+// released; once the sketch is running it is an ordinary input with an
+// on-module pull-up, so it doubles as the settings button. (The RP2040
+// XIAO's BOOT button is on the flash chip-select and can't be read.)
+#if defined(CONFIG_IDF_TARGET_ESP32C3)
+#define HAS_BOOT_BUTTON 1
+constexpr uint8_t PIN_BTN_BOOT = 9;     // GPIO9
+#endif
 const uint32_t BAUD_RATE = 115200;
-const uint8_t BUILD_NUMBER = 7;
+const uint8_t BUILD_NUMBER = 8;
 
 // Bring-up staging. The LED driver is brought up from loop() rather than
 // setup() so the heartbeat below starts printing before the RMT driver is
@@ -61,7 +69,8 @@ const uint8_t TAIL_FADE = 14;          // per frame; bigger = shorter tail
 const uint8_t BASE_GLOW = 0;           // 0 = off; ~40 shows the lines faintly
 const uint16_t FRAME_MS = 16;          // ~60 fps
 
-// Speed button cycles these (percent of the times above; lower = faster).
+// The BOOT button (and SW3) cycle these: percent of the times above,
+// lower = faster. Starts at the first.
 const uint8_t SPEED_STEPS[] = {100, 70, 50, 140};
 uint8_t speedStep = 0;
 
@@ -129,6 +138,9 @@ void setup() {
   pinMode(PIN_BTN_BRIGHT, INPUT_PULLUP);
   pinMode(PIN_BTN_SPEED, INPUT_PULLUP);
   pinMode(PIN_BTN_LINE, INPUT_PULLUP);
+#ifdef HAS_BOOT_BUTTON
+  pinMode(PIN_BTN_BOOT, INPUT_PULLUP);
+#endif
 }
 
 // base time scaled by the speed setting, with +/- JITTER_PCT randomness
@@ -251,7 +263,27 @@ void drawTrains(uint32_t now) {
   }
 }
 
+// The board's one setting for now: train speed. Runs that are already
+// under way finish at the old speed; every dwell and run after uses the
+// new one.
+void nextSetting() {
+  speedStep = (speedStep + 1) % sizeof(SPEED_STEPS);
+  Serial.printf("speed %u%% of base times\n", SPEED_STEPS[speedStep]);
+}
+
 void handleButtons() {
+#ifdef HAS_BOOT_BUTTON
+  // One step per press: act on the press edge, ignore holding it down.
+  static bool bootWasDown = false;
+  static uint32_t bootChanged = 0;
+  bool bootDown = digitalRead(PIN_BTN_BOOT) == LOW;
+  if (bootDown != bootWasDown && millis() - bootChanged > 40) {   // debounce
+    bootWasDown = bootDown;
+    bootChanged = millis();
+    if (bootDown) nextSetting();
+  }
+#endif
+
   static uint32_t lastPress = 0;
   if (millis() - lastPress < 250) return;   // debounce
   if (digitalRead(PIN_BTN_BRIGHT) == LOW) {
@@ -260,7 +292,7 @@ void handleButtons() {
     lastPress = millis();
   }
   if (digitalRead(PIN_BTN_SPEED) == LOW) {
-    speedStep = (speedStep + 1) % sizeof(SPEED_STEPS);
+    nextSetting();
     lastPress = millis();
   }
   // PIN_BTN_MODE / PIN_BTN_LINE reserved for future animation modes
